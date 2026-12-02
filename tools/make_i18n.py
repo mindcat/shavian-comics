@@ -30,6 +30,11 @@ STRINGS = {
     "read_with": "Read text with",
     "ocr_florence": "Florence-2 on this device (offline, ~270 MB once)",
     "ocr_florence_small": "Florence-2, smaller: for phones (offline, ~210 MB once)",
+    "ocr_qwen": "Qwen3-VL-2B: best, needs a desktop GPU (~1.9 GB once)",
+    "ocr_qwen_unavailable": "Qwen3-VL-2B: not available here ({reason})",
+    "qwen_phone": "not on phones or tablets",
+    "qwen_no_webgpu": "this browser has no WebGPU",
+    "qwen_no_gpu": "no usable GPU found",
     "ocr_groq": "Groq, with your own API key (better, online)",
     "groq_key": "Groq key",
     "groq_hint": "kept only in this browser; text crops are sent to Groq",
@@ -142,7 +147,7 @@ POST_FIX = {
 NAMES = ["𐑖𐑱𐑝𐑾𐑯", "𐑦𐑙𐑜𐑤𐑦𐑖", "𐑐𐑲𐑔𐑪𐑯"]
 
 # Kept as written in the Shavian interface
-KEEP = ["Florence-2", "Groq", "Pyodide", "API", "OCR", "MB", "px", "~"]
+KEEP = ["Qwen3-VL-2B", "WebGPU", "GPU", "Florence-2", "Groq", "Pyodide", "API", "OCR", "GB", "MB", "px", "~"]
 
 
 def protect(text):

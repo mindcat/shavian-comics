@@ -58,6 +58,8 @@ function applyLang() {
   }
   // The button offers the other language
   $("#lang").textContent = shaw ? I18N.en.lang_switch : I18N.shaw.lang_switch;
+  const q = $('#local-ocr option[value="qwen"]');
+  if (q && q.dataset.reason) q.textContent = t(q.dataset.i18n, { reason: t(`qwen_${q.dataset.reason}`) });
 }
 
 function setLang(lang) {
@@ -632,6 +634,28 @@ async function download() {
 }
 
 // ------------------------------------------------------------------ wiring
+// Qwen3-VL is only offered where it can run (WebGPU, not a phone); otherwise say why
+async function checkQwen() {
+  const opt = $('#local-ocr option[value="qwen"]');
+  try {
+    const { qwenSupport } = await import(new URL("web/local/backend.js", document.baseURI).href);
+    const { ok, reason } = await qwenSupport();
+    opt.disabled = !ok;
+    opt.dataset.i18n = ok ? "ocr_qwen" : "ocr_qwen_unavailable";
+    opt.dataset.reason = reason;
+  } catch {
+    opt.disabled = true;
+    opt.dataset.i18n = "ocr_qwen_unavailable";
+    opt.dataset.reason = "no_webgpu";
+  }
+  opt.textContent = t(opt.dataset.i18n, { reason: t(`qwen_${opt.dataset.reason || "no_webgpu"}`) });
+  const sel = $("#local-ocr");
+  if (opt.disabled && sel.value === "qwen") {  // chosen earlier on a device that could run it
+    sel.value = "florence";
+    localStorage.setItem("shavian-local-ocr", "florence");
+  }
+}
+
 function setupMode() {
   if (window.SHAVIAN_NO_SERVER) {  // e.g. GitHub Pages without a server: always in the browser
     state.mode = "local";
@@ -650,6 +674,7 @@ function setupMode() {
   });
   key.addEventListener("change", () => localStorage.setItem("shavian-groq-key", key.value.trim()));
   setMode(state.mode);
+  checkQwen();
 }
 
 function setup() {

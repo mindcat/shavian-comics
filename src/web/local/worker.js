@@ -9,12 +9,19 @@ const ORT_URL = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 const TRANSFORMERS_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1";
 const PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.28.0/full/";
 const FLORENCE_ID = "onnx-community/Florence-2-base-ft";
+// Qwen3-VL needs transformers.js 4.x; it runs in its own worker, so Florence-2 keeps 3.7.1
+const TRANSFORMERS4_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+const QWEN_ID = "onnx-community/Qwen3-VL-2B-Instruct-ONNX";
+const QWEN_MAX_SIDE = 896;  // Qwen's cost grows with image size; comic lettering stays legible at this
+const OCR_PROMPT = "Transcribe the text, all lowercase unless it is a proper name or place. " +
+  "If it isn't actual text, return an empty string. Reply with the text only.";
 const CTD_SIZE = 1024;
 
 let assets = null;       // {ctd, dict, shaw, textproc, nltk: {weights, tagdict, classes}}
 let lowMemory = false;   // phones/tablets: CPU only
 let smallOcr = false;    // 4-bit Florence-2 (about a quarter smaller) for low-memory devices
-let ctdSession = null, florence = null, py = null;
+let ctdSession = null, florence = null, qwen = null, py = null;
+
 const loading = {};
 
 const progress = (what, loaded, total) => postMessage({ progress: { what, loaded, total } });
@@ -127,6 +134,55 @@ async function runFlorence({ crops }) {
   return out;
 }
 
+// ---------------------------------------------------------------- Qwen3-VL-2B OCR (desktop GPUs)
+async function loadQwen() {
+  const tf = await import(TRANSFORMERS4_URL);
+  tf.env.allowLocalModels = false;
+  // WebGPU only: these 4-bit builds use an operation (GatherBlockQuantized) that the
+  // CPU (WebAssembly) path doesn't implement, and on the CPU the model wouldn't fit anyway
+  const adapter = navigator.gpu && await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("Qwen3-VL needs WebGPU (a GPU this browser can use)");
+  const device = "webgpu";
+  // With 16-bit floats: the vision encoder (what "sees" the letters) in 16-bit, the language
+  // part in 4-bit. Without: 4-bit throughout, which reads noticeably worse.
+  const dtype = adapter.features.has("shader-f16")
+    ? { embed_tokens: "q4f16", vision_encoder: "fp16", decoder_model_merged: "q4f16" }
+    : "q4";
+  const files = {};
+  const onProgress = p => {
+    if (p.status === "progress" && p.file) {
+      files[p.file] = [p.loaded || 0, p.total || 0];
+      const loaded = Object.values(files).reduce((a, v) => a + v[0], 0);
+      const total = Object.values(files).reduce((a, v) => a + v[1], 0);
+      progress(`OCR model (~${typeof dtype === "string" ? 1500 : 1900} MB, first time only)`, loaded, total);
+    }
+  };
+  const model = await tf.Qwen3VLForConditionalGeneration.from_pretrained(QWEN_ID, {
+    dtype, device, progress_callback: onProgress });
+  const processor = await tf.AutoProcessor.from_pretrained(QWEN_ID);
+  qwen = { tf, model, processor, device, dtype };
+  return qwen;
+}
+
+async function runQwen({ crops }) {
+  const q = qwen || await (loading.qwen ||= loadQwen());
+  const out = [];
+  for (const [k, c] of crops.entries()) {
+    if (crops.length > 1) progress(`reading text ${k + 1} / ${crops.length}`, 0, 0);
+    let image = new q.tf.RawImage(c.data, c.w, c.h, 3);
+    const scale = QWEN_MAX_SIDE / Math.max(c.w, c.h);
+    if (scale < 1) image = await image.resize(Math.round(c.w * scale), Math.round(c.h * scale));
+    const messages = [{ role: "user", content: [{ type: "image" }, { type: "text", text: OCR_PROMPT }] }];
+    const text = q.processor.apply_chat_template(messages, { add_generation_prompt: true });
+    const inputs = await q.processor(text, image);
+    const ids = await q.model.generate({ ...inputs, max_new_tokens: 160, do_sample: false });
+    const promptLength = inputs.input_ids.dims.at(-1);
+    const decoded = q.processor.batch_decode(ids.slice(null, [promptLength, null]), { skip_special_tokens: true });
+    out.push(decoded[0].trim());
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- shaw.py via Pyodide
 async function loadPy() {
   const { loadPyodide } = await import(PYODIDE_URL + "pyodide.mjs");
@@ -173,7 +229,10 @@ async function release({ ctd = false, ocr = false, python = false }) {
 }
 
 const ops = {
-  init: async ({ urls, lowMem, smallOcr: small }) => { assets = urls; lowMemory = !!lowMem; smallOcr = !!small; return true; },
+  init: async ({ urls, lowMem, smallOcr: small }) => {
+    assets = urls; lowMemory = !!lowMem; smallOcr = !!small; return true;
+  },
+  qwen: runQwen,
   release,
   ctd: runCtd,
   florence: runFlorence,

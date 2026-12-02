@@ -70,7 +70,25 @@ const errorResponse = (detail, status = 400) => jsonResponse({ detail }, status)
 
 // Each kind of model gets its own worker. WebAssembly memory never shrinks, so the
 // only way to really give memory back (which phones need) is to terminate a worker.
-const WORKER_FOR = { ctd: "ctd", florence: "ocr", translit: "py", tidyCapitals: "py", clean: "py" };
+const WORKER_FOR = { ctd: "ctd", florence: "ocr", qwen: "qwen", translit: "py", tidyCapitals: "py", clean: "py" };
+
+// Developer switch (localStorage "shavian-qwen-software" = "1"): also accept a software-emulated
+// GPU (e.g. SwiftShader), which real visitors shouldn't get: it would be far too slow
+const QWEN_ALLOW_SOFTWARE = (() => { try { return localStorage.getItem("shavian-qwen-software") === "1"; } catch { return false; } })();
+
+// Can this device run Qwen3-VL-2B? It needs a real GPU through WebGPU (the weights live in
+// GPU memory) and isn't offered on phones/tablets, whose per-page memory is far too small.
+export async function qwenSupport() {
+  if (LOW_MEMORY && !QWEN_ALLOW_SOFTWARE) return { ok: false, reason: "phone" };
+  if (!navigator.gpu) return { ok: false, reason: "no_webgpu" };
+  let adapter = null;
+  try { adapter = await navigator.gpu.requestAdapter(); } catch {}
+  if (!adapter) return { ok: false, reason: "no_gpu" };
+  const info = adapter.info || {};
+  const software = info.isFallbackAdapter || /swiftshader|llvmpipe|software/i.test(`${info.architecture} ${info.vendor} ${info.description}`);
+  if (software && !QWEN_ALLOW_SOFTWARE) return { ok: false, reason: "no_gpu" };
+  return { ok: true, reason: "" };
+}
 
 export class LocalBackend {
   constructor(assets) {
@@ -98,7 +116,8 @@ export class LocalBackend {
         error ? call.reject(new Error(error)) : call.resolve(result);
       };
       // Messages are handled in order, so init always runs before the first real call
-      w.postMessage({ id: 0, op: "init", args: { urls: this.assets, lowMem: this.lowMemory, smallOcr: this.ocrMode === "florence-small" } });
+      w.postMessage({ id: 0, op: "init", args: { urls: this.assets, lowMem: this.lowMemory,
+                                                   smallOcr: this.ocrMode === "florence-small" } });
       this.workers[kind] = { w, calls };
     }
     return this.workers[kind];
@@ -123,7 +142,7 @@ export class LocalBackend {
 
   // Called by the page when it's done reading a comic, or is about to pick a new one
   releaseModels() {
-    if (this.lowMemory) { this.terminate("ctd"); this.terminate("ocr"); }
+    if (this.lowMemory) { this.terminate("ctd"); this.terminate("ocr"); this.terminate("qwen"); }
   }
 
   get ocrMode() { return localStorage.getItem("shavian-local-ocr") || "florence"; }
@@ -165,7 +184,8 @@ export class LocalBackend {
     return {
       ready: true, loading: null, local: true,
       device: `this device${gpu ? " (WebGPU)" : ""}`,
-      ocr: groq ? "Groq (your key)" : `Florence-2-base${this.ocrMode === "florence-small" ? ", smaller" : ""} (on device)`,
+      ocr: groq ? "Groq (your key)" : this.ocrMode === "qwen" ? "Qwen3-VL-2B (on device)"
+        : `Florence-2-base${this.ocrMode === "florence-small" ? ", smaller" : ""} (on device)`,
       low_memory: this.lowMemory,
       // Phones read every region in one go, so the OCR model can be unloaded before Python runs
       ocr_batch: groq || this.lowMemory, ocr_fallback: null, dictionary: "amer",
@@ -263,6 +283,14 @@ export class LocalBackend {
     let texts;
     if (this.ocrMode === "groq" && this.groqKey) {
       texts = await this.call("clean", { texts: await groqOcr(crops, this.groqKey) });
+    } else if (this.ocrMode === "qwen") {
+      // Qwen usually answers in sentence case as asked; when it answers in capitals instead,
+      // re-case it like Florence-2's output (otherwise every word would get a namer dot)
+      const raw = await this.call("qwen", { crops: crops.map(c => c.up) });
+      const shouty = raw.map(t => (t.match(/[A-Z]/g) || []).length > (t.match(/[a-z]/g) || []).length);
+      const tidied = await this.call("tidyCapitals", { texts: raw.filter((_, i) => shouty[i]) });
+      const cleaned = await this.call("clean", { texts: raw.filter((_, i) => !shouty[i]) });
+      texts = raw.map((_, i) => (shouty[i] ? tidied : cleaned).shift());
     } else {
       const raw = await this.call("florence", { crops: crops.map(c => c.up) });
       if (this.lowMemory) this.terminate("ocr");  // never hold the OCR model and Python at once on phones
